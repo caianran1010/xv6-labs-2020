@@ -1,0 +1,7 @@
+page 0 contains the code and data of the init process.
+
+page 1 is the guard page below the user stack. It is mapped in the page table, but user-mode code cannot access it because PTE_U is not set.
+
+page 2 contains the user stack.
+
+When running in user mode, the process cannot read or write the memory mapped by page 1. Accessing page 1 will cause a page fault.

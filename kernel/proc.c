@@ -106,6 +106,13 @@ allocproc(void)
 
 found:
   p->pid = allocpid();
+  if((p->kpagetable = kvmmake()) == 0){
+    freeproc(p);
+    release(&p->lock);
+    return 0;
+  }
+
+  kvmmap_pagetable(p->kpagetable, p->kstack, kvmpa(p->kstack), PGSIZE, PTE_R | PTE_W);
 
   // Allocate a trapframe page.
   if((p->trapframe = (struct trapframe *)kalloc()) == 0){
@@ -126,7 +133,6 @@ found:
   memset(&p->context, 0, sizeof(p->context));
   p->context.ra = (uint64)forkret;
   p->context.sp = p->kstack + PGSIZE;
-
   return p;
 }
 
@@ -141,6 +147,9 @@ freeproc(struct proc *p)
   p->trapframe = 0;
   if(p->pagetable)
     proc_freepagetable(p->pagetable, p->sz);
+  if(p->kpagetable)
+    kvmfree(p->kpagetable);
+  p->kpagetable = 0;
   p->pagetable = 0;
   p->sz = 0;
   p->pid = 0;
@@ -220,6 +229,9 @@ userinit(void)
   // and data into it.
   uvminit(p->pagetable, initcode, sizeof(initcode));
   p->sz = PGSIZE;
+  
+  if(uvm2kvm(p->pagetable, p->kpagetable, 0, p->sz) < 0)
+    panic("userinit: uvm2kvm");
 
   // prepare for the very first "return" from kernel to user.
   p->trapframe->epc = 0;      // user program counter
@@ -238,18 +250,35 @@ userinit(void)
 int
 growproc(int n)
 {
-  uint sz;
+  uint oldsz, newsz;
   struct proc *p = myproc();
 
-  sz = p->sz;
+  oldsz = p->sz;
+  newsz = oldsz;
+
   if(n > 0){
-    if((sz = uvmalloc(p->pagetable, sz, sz + n)) == 0) {
+    if((uint64)oldsz + n >= PLIC)
+      return -1;
+
+    if((newsz = uvmalloc(p->pagetable, oldsz, oldsz + n)) == 0)
+      return -1;
+
+    if(uvm2kvm(p->pagetable, p->kpagetable, oldsz, newsz) < 0){
+      uvmdealloc(p->pagetable, newsz, oldsz);
       return -1;
     }
   } else if(n < 0){
-    sz = uvmdealloc(p->pagetable, sz, sz + n);
+    newsz = uvmdealloc(p->pagetable, oldsz, oldsz + n);
+
+    if(PGROUNDUP(newsz) < PGROUNDUP(oldsz)){
+      uvmunmap(p->kpagetable,
+               PGROUNDUP(newsz),
+               (PGROUNDUP(oldsz) - PGROUNDUP(newsz)) / PGSIZE,
+               0);
+    }
   }
-  p->sz = sz;
+
+  p->sz = newsz;
   return 0;
 }
 
@@ -268,12 +297,19 @@ fork(void)
   }
 
   // Copy user memory from parent to child.
+  // Copy user memory from parent to child.
   if(uvmcopy(p->pagetable, np->pagetable, p->sz) < 0){
     freeproc(np);
     release(&np->lock);
     return -1;
   }
   np->sz = p->sz;
+
+  if(uvm2kvm(np->pagetable, np->kpagetable, 0, np->sz) < 0){
+    freeproc(np);
+    release(&np->lock);
+    return -1;
+  }
 
   np->parent = p;
 
@@ -473,10 +509,14 @@ scheduler(void)
         // before jumping back to us.
         p->state = RUNNING;
         c->proc = p;
+
+        w_satp(MAKE_SATP(p->kpagetable));
+        sfence_vma();
+
         swtch(&c->context, &p->context);
 
-        // Process is done running for now.
-        // It should have changed its p->state before coming back.
+        kvminithart();
+
         c->proc = 0;
 
         found = 1;

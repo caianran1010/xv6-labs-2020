@@ -140,6 +140,58 @@ kvmpa(uint64 va)
   pa = PTE2PA(*pte);
   return pa+off;
 }
+void
+kvmmap_pagetable(pagetable_t pagetable, uint64 va, uint64 pa, uint64 sz, int perm)
+{
+  if(mappages(pagetable, va, sz, pa, perm) != 0)
+    panic("kvmmap_pagetable");
+}
+
+pagetable_t
+kvmmake(void)
+{
+  pagetable_t pagetable;
+
+  pagetable = (pagetable_t) kalloc();
+  if(pagetable == 0)
+    return 0;
+
+  memset(pagetable, 0, PGSIZE);
+
+  kvmmap_pagetable(pagetable, UART0, UART0, PGSIZE, PTE_R | PTE_W);
+  kvmmap_pagetable(pagetable, VIRTIO0, VIRTIO0, PGSIZE, PTE_R | PTE_W);
+
+  // 注意：这里不要映射 CLINT！
+  // kvmmap_pagetable(pagetable, CLINT, CLINT, 0x10000, PTE_R | PTE_W);
+
+  kvmmap_pagetable(pagetable, PLIC, PLIC, 0x400000, PTE_R | PTE_W);
+
+  kvmmap_pagetable(pagetable, KERNBASE, KERNBASE, (uint64)etext - KERNBASE, PTE_R | PTE_X);
+  kvmmap_pagetable(pagetable, (uint64)etext, (uint64)etext, PHYSTOP - (uint64)etext, PTE_R | PTE_W);
+
+  kvmmap_pagetable(pagetable, TRAMPOLINE, (uint64)trampoline, PGSIZE, PTE_R | PTE_X);
+
+  return pagetable;
+}
+
+void
+kvmfree(pagetable_t pagetable)
+{
+  for(int i = 0; i < 512; i++){
+    pte_t pte = pagetable[i];
+
+    if(pte & PTE_V){
+      pagetable[i] = 0;
+
+      if((pte & (PTE_R | PTE_W | PTE_X)) == 0){
+        uint64 child = PTE2PA(pte);
+        kvmfree((pagetable_t)child);
+      }
+    }
+  }
+
+  kfree((void*)pagetable);
+}
 
 // Create PTEs for virtual addresses starting at va that refer to
 // physical addresses starting at pa. va and size might not
@@ -164,6 +216,36 @@ mappages(pagetable_t pagetable, uint64 va, uint64 size, uint64 pa, int perm)
     a += PGSIZE;
     pa += PGSIZE;
   }
+  return 0;
+}
+int
+uvm2kvm(pagetable_t upagetable, pagetable_t kpagetable, uint64 oldsz, uint64 newsz)
+{
+  pte_t *pte;
+  uint64 pa, i;
+  uint flags;
+
+  if(newsz >= PLIC)
+    return -1;
+
+  oldsz = PGROUNDUP(oldsz);
+
+  for(i = oldsz; i < newsz; i += PGSIZE){
+    pte = walk(upagetable, i, 0);
+    if(pte == 0)
+      panic("uvm2kvm: pte should exist");
+    if((*pte & PTE_V) == 0)
+      panic("uvm2kvm: page not present");
+
+    pa = PTE2PA(*pte);
+    flags = PTE_FLAGS(*pte) & ~PTE_U;
+
+    if(mappages(kpagetable, i, PGSIZE, pa, flags) != 0){
+      uvmunmap(kpagetable, oldsz, (i - oldsz) / PGSIZE, 0);
+      return -1;
+    }
+  }
+
   return 0;
 }
 
@@ -379,23 +461,7 @@ copyout(pagetable_t pagetable, uint64 dstva, char *src, uint64 len)
 int
 copyin(pagetable_t pagetable, char *dst, uint64 srcva, uint64 len)
 {
-  uint64 n, va0, pa0;
-
-  while(len > 0){
-    va0 = PGROUNDDOWN(srcva);
-    pa0 = walkaddr(pagetable, va0);
-    if(pa0 == 0)
-      return -1;
-    n = PGSIZE - (srcva - va0);
-    if(n > len)
-      n = len;
-    memmove(dst, (void *)(pa0 + (srcva - va0)), n);
-
-    len -= n;
-    dst += n;
-    srcva = va0 + PGSIZE;
-  }
-  return 0;
+  return copyin_new(pagetable, dst, srcva, len);
 }
 
 // Copy a null-terminated string from user to kernel.
@@ -405,38 +471,33 @@ copyin(pagetable_t pagetable, char *dst, uint64 srcva, uint64 len)
 int
 copyinstr(pagetable_t pagetable, char *dst, uint64 srcva, uint64 max)
 {
-  uint64 n, va0, pa0;
-  int got_null = 0;
+  return copyinstr_new(pagetable, dst, srcva, max);
+}
 
-  while(got_null == 0 && max > 0){
-    va0 = PGROUNDDOWN(srcva);
-    pa0 = walkaddr(pagetable, va0);
-    if(pa0 == 0)
-      return -1;
-    n = PGSIZE - (srcva - va0);
-    if(n > max)
-      n = max;
+static void
+vmprint_walk(pagetable_t pagetable, int level)
+{
+  for(int i = 0; i < 512; i++){
+    pte_t pte = pagetable[i];
 
-    char *p = (char *) (pa0 + (srcva - va0));
-    while(n > 0){
-      if(*p == '\0'){
-        *dst = '\0';
-        got_null = 1;
-        break;
-      } else {
-        *dst = *p;
+    if(pte & PTE_V){
+      for(int j = 0; j < level; j++){
+        printf("..");
       }
-      --n;
-      --max;
-      p++;
-      dst++;
-    }
 
-    srcva = va0 + PGSIZE;
+      uint64 pa = PTE2PA(pte);
+      printf("%d: pte %p pa %p\n", i, pte, pa);
+
+      if((pte & (PTE_R | PTE_W | PTE_X)) == 0){
+        vmprint_walk((pagetable_t)pa, level + 1);
+      }
+    }
   }
-  if(got_null){
-    return 0;
-  } else {
-    return -1;
-  }
+}
+
+void
+vmprint(pagetable_t pagetable)
+{
+  printf("page table %p\n", pagetable);
+  vmprint_walk(pagetable, 1);
 }
