@@ -484,3 +484,107 @@ sys_pipe(void)
   }
   return 0;
 }
+uint64
+sys_mmap(void)
+{
+  uint64 addr;
+  int length, prot, flags, fd, offset;
+  struct file *f;
+  struct proc *p = myproc();
+
+  if(argaddr(0, &addr) < 0)
+    return -1;
+  if(argint(1, &length) < 0)
+    return -1;
+  if(argint(2, &prot) < 0)
+    return -1;
+  if(argint(3, &flags) < 0)
+    return -1;
+  if(argfd(4, &fd, &f) < 0)
+    return -1;
+  if(argint(5, &offset) < 0)
+    return -1;
+
+  if(length <= 0)
+    return -1;
+
+  if((prot & PROT_WRITE) && flags == MAP_SHARED && f->writable == 0)
+    return -1;
+
+  struct vma *v = 0;
+  for(int i = 0; i < NVMA; i++){
+    if(p->vmas[i].used == 0){
+      v = &p->vmas[i];
+      break;
+    }
+  }
+
+  if(v == 0)
+    return -1;
+
+  uint64 mapaddr = PGROUNDUP(p->sz);
+  uint64 len = PGROUNDUP(length);
+
+  p->sz = mapaddr + len;
+
+  v->used = 1;
+  v->addr = mapaddr;
+  v->length = length;
+  v->prot = prot;
+  v->flags = flags;
+  v->file = f;
+  v->offset = offset;
+
+  filedup(f);
+
+  return mapaddr;
+}
+uint64
+sys_munmap(void)
+{
+  uint64 addr;
+  int length;
+  struct proc *p = myproc();
+
+  if(argaddr(0, &addr) < 0)
+    return -1;
+  if(argint(1, &length) < 0)
+    return -1;
+
+  if(length <= 0)
+    return -1;
+
+  struct vma *v = 0;
+  for(int i = 0; i < NVMA; i++){
+    if(p->vmas[i].used && addr >= p->vmas[i].addr &&
+       addr < p->vmas[i].addr + p->vmas[i].length){
+      v = &p->vmas[i];
+      break;
+    }
+  }
+
+  if(v == 0)
+    return -1;
+
+  uint64 a = PGROUNDDOWN(addr);
+  uint64 end = PGROUNDUP(addr + length);
+
+  if(v->flags == MAP_SHARED){
+    filewrite(v->file, addr, length);
+  }
+
+  uvmunmap(p->pagetable, a, (end - a) / PGSIZE, 1);
+
+  if(addr == v->addr && length >= v->length){
+    fileclose(v->file);
+    v->used = 0;
+  } else if(addr == v->addr){
+    v->addr += length;
+    v->offset += length;
+    v->length -= length;
+  } else {
+    v->length = addr - v->addr;
+  }
+
+  return 0;
+}

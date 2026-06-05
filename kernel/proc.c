@@ -5,6 +5,7 @@
 #include "spinlock.h"
 #include "proc.h"
 #include "defs.h"
+#include "fcntl.h"
 
 struct cpu cpus[NCPU];
 
@@ -281,7 +282,14 @@ fork(void)
     return -1;
   }
   np->sz = p->sz;
-
+  for(int i = 0; i < NVMA; i++){
+    if(p->vmas[i].used){
+      np->vmas[i] = p->vmas[i];
+      filedup(np->vmas[i].file);
+    } else {
+      np->vmas[i].used = 0;
+    }
+  }
   np->parent = p;
 
   // copy saved user registers.
@@ -345,6 +353,17 @@ exit(int status)
     panic("init exiting");
 
   // Close all open files.
+  for(int i = 0; i < NVMA; i++){
+    if(p->vmas[i].used){
+      if(p->vmas[i].flags == MAP_SHARED){
+        filewrite(p->vmas[i].file, p->vmas[i].addr, p->vmas[i].length);
+      }
+      uvmunmap(p->pagetable, p->vmas[i].addr,
+              PGROUNDUP(p->vmas[i].length) / PGSIZE, 1);
+      fileclose(p->vmas[i].file);
+      p->vmas[i].used = 0;
+    }
+  }
   for(int fd = 0; fd < NOFILE; fd++){
     if(p->ofile[fd]){
       struct file *f = p->ofile[fd];

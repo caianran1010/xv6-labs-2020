@@ -5,6 +5,10 @@
 #include "spinlock.h"
 #include "proc.h"
 #include "defs.h"
+#include "fs.h"
+#include "sleeplock.h"
+#include "file.h"
+#include "fcntl.h"
 
 struct spinlock tickslock;
 uint ticks;
@@ -65,6 +69,56 @@ usertrap(void)
     intr_on();
 
     syscall();
+  } else if(r_scause() == 13 || r_scause() == 15) {
+  uint64 va = r_stval();
+  struct vma *v = 0;
+
+  for(int i = 0; i < NVMA; i++){
+    if(p->vmas[i].used &&
+       va >= p->vmas[i].addr &&
+       va < p->vmas[i].addr + p->vmas[i].length){
+      v = &p->vmas[i];
+      break;
+    }
+  }
+
+  if(v == 0){
+    p->killed = 1;
+  } else {
+    uint64 mem = (uint64)kalloc();
+
+    if(mem == 0){
+      p->killed = 1;
+    } else {
+      memset((void*)mem, 0, PGSIZE);
+
+      uint64 pageva = PGROUNDDOWN(va);
+      uint64 offset = v->offset + pageva - v->addr;
+
+      ilock(v->file->ip);
+      int n = readi(v->file->ip, 0, mem, offset, PGSIZE);
+      iunlock(v->file->ip);
+
+      if(n < 0){
+        kfree((void*)mem);
+        p->killed = 1;
+      } else {
+        int perm = PTE_U;
+
+        if(v->prot & PROT_READ)
+          perm |= PTE_R;
+        if(v->prot & PROT_WRITE)
+          perm |= PTE_W;
+        if(v->prot & PROT_EXEC)
+          perm |= PTE_X;
+
+        if(mappages(p->pagetable, pageva, PGSIZE, mem, perm) != 0){
+          kfree((void*)mem);
+          p->killed = 1;
+        }
+      }
+    } 
+  } 
   } else if((which_dev = devintr()) != 0){
     // ok
   } else {
